@@ -114,19 +114,17 @@
 
 {% form_errors importForm %}
 <div class='box center'>
-    This allows you to import bookmarks from another application or browser. When exporting from them, you should be
-    given a &quot;html&quot; file, simply select that file here and click import.<br/><br/>
-    
-    Note that not all applications include information about tags, so clicking "Include Tags" may not do anything. In
-    addition, information about tags, such as their colour and links to other tags is never included, even if you
-    export bookmarks from BMAT.<br/><br/>
-    
+    Choose an HTML bookmark export from your browser or BMAT. If the file contains tags, you can import their
+    names. Tag colours and links between tags are not included.<br/><br/>
+
     <form enctype='multipart/form-data' action='{% url "user:import" %}' method='POST'>
         {% csrf_token %}
         {{ importForm.file }}<br/>
+        <div id='import-status' role='status' data-limit='{{ import_preview_limit }}'></div>
         <label>{{ importForm.use_tags }} Include Tags</label><br/><br/>
         <input type='submit' value='Import Bookmarks From HTML'/>
     </form>
+    <script src='{% static "users/import.js" %}' defer></script>
 </div>
 
 <div class='box center'>

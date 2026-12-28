@@ -3,33 +3,25 @@
 from django.contrib.auth import logout as alogout, login as alogin, authenticate
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm
+from django.db import DataError, transaction
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import render, redirect
 from django.template.response import TemplateResponse
 from django.views.decorators.http import require_POST
-from django.forms.utils import ErrorList
 from django.urls import reverse
 
 from django.conf import settings
 from bookmarks.models import Bookmark
+from tags import makeslug
+from tags.models import Tag
 from users.forms import ImportForm, CustomUserCreationForm, SettingsForm, EmailForm, ThemeForm
 from users.utils import clean_trial, make_trial_user
 
 import random
 import string
-import re, datetime
+from datetime import datetime, timezone
+from html.parser import HTMLParser
 
-try:
-    import html
-except ImportError:
-    html = None
-    import HTMLParser
-
-def _unescape(text):
-    if html:
-        return html.unescape(text)
-    else:
-        return HTMLParser.HTMLParser().unescape(text)
 
 def _make_context(request, form_name, form_value):
     ctx = {}
@@ -37,6 +29,7 @@ def _make_context(request, form_name, form_value):
     # TODO: Is creating forms expensive
     ctx["area"] = "user"
     ctx["importForm"] = ImportForm()
+    ctx["import_preview_limit"] = settings.FILE_UPLOAD_MAX_MEMORY_SIZE
     ctx["pass_form"] = PasswordChangeForm(request.user)
     ctx["email_form"] = EmailForm(instance=request.user)
     ctx["settings_form"] = SettingsForm(instance=request.user.settings)
@@ -138,33 +131,20 @@ def importFile(request):
     """
     
     form = ImportForm(request.POST, request.FILES)
-    
-    error = False
-    
-    def add_error(message):
-        error_list = form._errors.setdefault("file", ErrorList())
-        error_list.append(message)
-    
-    if not form.is_valid():
-        error = True
-    
-    if not error and request.FILES["file"].multiple_chunks():
-        add_error("File too large")
-        error = True
-    
-    if not error:
-        try:
-            _handle_import(request.FILES["file"].read(), form.data.get("use_tags", False), request.user)
-        except:
-            add_error("File is invalid or not of a supported format")
-            error = True
-    
-    if error:
-        ctx = _make_context(request, "importForm", form)
-        
-        return TemplateResponse(request, "users/index.html", ctx, status=422)
-    
-    return HttpResponseRedirect("/")
+    if form.is_valid():
+        upload = form.cleaned_data["file"]
+        if upload.multiple_chunks():
+            form.add_error("file", "File too large")
+        else:
+            try:
+                _handle_import(upload.read(), form.cleaned_data["use_tags"], request.user)
+            except (ValueError, OverflowError, OSError, DataError):
+                form.add_error("file", "Choose a valid HTML bookmark export containing at least one bookmark.")
+            else:
+                return HttpResponseRedirect("/")
+
+    ctx = _make_context(request, "importForm", form)
+    return TemplateResponse(request, "users/index.html", ctx, status=422)
 
 
 @require_POST
@@ -293,53 +273,73 @@ def upgrade(request):
     return TemplateResponse(request, "users/register.html", context)
 
 
+class BookmarkParser(HTMLParser):
+    """Read bookmark entries (<DT><A ...>title</A>) but not links in descriptions."""
+
+    def __init__(self):
+        super().__init__()
+        self.bookmarks = []
+        self.in_term = False
+        self.link = None
+
+    def _require_closed_link(self):
+        if self.link is not None:
+            raise ValueError("Incomplete bookmark")
+
+    def handle_starttag(self, tag, attrs):
+        # Browser exports usually omit the closing </DT>.
+        if tag in ("dt", "dd", "dl", "h3"):
+            self._require_closed_link()
+            self.in_term = tag == "dt"
+        elif self.in_term and tag == "a":
+            self._require_closed_link()
+            self.link = dict(attrs)
+            self.title = []
+
+    def handle_data(self, data):
+        if self.link is not None:
+            self.title.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("dt", "dl"):
+            self._require_closed_link()
+            self.in_term = False
+        elif tag == "a" and self.link is not None:
+            url = (self.link.get("href") or "").strip()
+            if not url:
+                raise ValueError("Missing bookmark URL")
+            title = "".join(self.title).strip() or url
+            tags = (self.link.get("tags") or "").split(",")
+            date = self.link.get("add_date") or ""
+            added = datetime.fromtimestamp(int(date), timezone.utc) if date.isdigit() else None
+            self.bookmarks.append((url, title, tags, added))
+            self.link = None
+
+    def close(self):
+        super().close()
+        self._require_closed_link()
+        if not self.bookmarks:
+            raise ValueError("No bookmarks found")
+
+
+@transaction.atomic
 def _handle_import(contents, use_tags, owner):
-    """ Handles the import of a bookmarks file
-    
-    Loops through all links in the file and adds them as bookmarks. It then tags them if the file contains tags and
-    "use_tags" is true.
-    """
-    
-    lines = contents.decode("utf-8").split("\n")
-    
-    title = re.compile(r"<a.*?>(.+?)</a>", re.I)
-    url = re.compile(r"""<a.*href=['"](.+?)['"]""", re.I)
-    tags = re.compile(r"""<a.*?tags=["'](.+?)["']""", re.I)
-    addTime = re.compile(r"""<a.*?add_date=["'](\d+?)["']""", re.I)
-    
-    for l in lines:
-        if "<a" in l.lower() and "</a>" in l.lower():
-            bookmark = {}
-            
-            bookmark["title"] = title.search(l)
-            if not bookmark["title"]:
-                continue
-            bookmark["title"] = _unescape(bookmark["title"].group(1))
-            
-            bookmark["url"] = url.search(l)
-            if not bookmark["url"]:
-                continue
-            bookmark["url"] = _unescape(bookmark["url"].group(1))
-            
-            bookmark["tags"] = [];
-            if use_tags:
-                result = tags.search(l)
-                if result:
-                    bookmark["tags"] = map(_unescape, result.group(1).split(","))
-            
-            bookmark["added"] = addTime.search(l)
-            if bookmark["added"]:
-                bookmark["added"] = bookmark["added"].group(1)
-            
-            if not Bookmark.objects.filter(owner=owner, url=bookmark["url"]).exists():
-                bm = Bookmark(owner=owner, url=bookmark["url"], title=bookmark["title"])
-                
-                bm.save()
-                if bookmark["added"]:
-                    bm.added = datetime.datetime.fromtimestamp(int(bookmark["added"]))
-                
-                for t in bookmark["tags"]:
-                    bm.tag(t)
-                
-                bm.save()
-                bm.autotag_rules()
+    parser = BookmarkParser()
+    parser.feed(contents.decode("utf-8"))
+    parser.close()
+
+    for url, title, tags, added in parser.bookmarks:
+        if Bookmark.objects.filter(owner=owner, url=url).exists():
+            continue
+
+        bm = Bookmark.objects.create(owner=owner, url=url, title=title)
+        if added is not None:
+            bm.added = added
+            bm.save(update_fields=["added"])
+
+        if use_tags:
+            for name in map(str.strip, tags):
+                if name:
+                    tag, _ = Tag.objects.get_or_create(owner=owner, slug=makeslug(name), defaults={"name": name})
+                    bm.tag(tag)
+        bm.autotag_rules()
