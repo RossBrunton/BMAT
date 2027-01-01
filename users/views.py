@@ -3,7 +3,7 @@
 from django.contrib.auth import logout as alogout, login as alogin, authenticate
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render, redirect
 from django.template.response import TemplateResponse
 from django.views.decorators.http import require_POST
@@ -46,6 +46,19 @@ def _make_context(request, form_name, form_value):
     
     return ctx
 
+def _autosave_preferences(form):
+    if not form.is_valid():
+        return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
+
+    # Another tab may have saved a different preference since this page loaded.
+    changed = form.data.getlist("changed") or form.fields.keys()
+    if not set(changed).issubset(form.fields):
+        return JsonResponse({"saved": False}, status=400)
+    preferences = form.save(commit=False)
+    preferences.save(update_fields=changed)
+    return JsonResponse({"saved": True})
+
+
 @login_required
 def home(request, note=""):
     """ The settings page for users
@@ -58,6 +71,8 @@ def home(request, note=""):
     """
     if request.method == "POST" and not note:
         form = SettingsForm(request.POST, instance=request.user.settings)
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return _autosave_preferences(form)
         if form.is_valid():
             form.save()
             note = "Settings Updated Successfully"
@@ -118,6 +133,8 @@ def theme_change(request):
     """
     if request.method == "POST":
         form = ThemeForm(request.POST, instance=request.user.settings)
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return _autosave_preferences(form)
         if form.is_valid():
             form.save()
             return home(request, "Theme Changed Successfully")

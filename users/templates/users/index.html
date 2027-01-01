@@ -63,7 +63,7 @@
 
 {% form_errors settings_form %}
 <div class='box center'>
-    <form method='POST' action='{% url "user:home" %}'>
+    <form class="autosave" method='POST' action='{% url "user:home" %}'>
         {% csrf_token %}
         <label>Invalid URL Handling<br/>
             {{ settings_form.url_settings }}</label><br/><br/>
@@ -71,6 +71,7 @@
         <label>{{ settings_form.hide_settings }} Hide settings button on navbar (you can access it from the bottom of the page)
         </label><br/><br/>
         <input type='submit' value='Update Settings'/>
+        <span role="status"></span>
     </form>
 </div>
 
@@ -101,10 +102,11 @@
 </div>
 
 <div class='box center'>
-    <form action='{% url "user:theme_change" %}' method='POST'>
+    <form class="autosave" action='{% url "user:theme_change" %}' method='POST'>
         {% csrf_token %}
         {{ theme_form.theme }}
         <input type='submit' value='Set Theme'/>
+        <span role="status"></span>
     </form>
 </div>
 

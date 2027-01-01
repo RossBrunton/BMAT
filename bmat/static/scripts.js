@@ -227,6 +227,7 @@ window.bmatFn = function() {
             
             // Change the theme of the page
             $("#themeLink").attr("href", $("#themeLink").data("prefix") + value + ".css");
+            form.find("input[name=theme]").trigger("change");
         });
     };
     
@@ -313,6 +314,75 @@ window.bmatFn = function() {
     
     // Add the listeners on initial load
     var _ready = function() {
+        $("form.autosave").each(function() {
+            var form = $(this);
+            var status = form.find('[role="status"]').text("Changes save automatically.");
+            var retry = form.find(":submit").hide();
+            var saving = false;
+            var dirty = {};
+            var failed = {};
+
+            function warnBeforeLeaving(event) {
+                event.preventDefault();
+                event.returnValue = true;
+            }
+
+            // Serialize requests per form so a slow response cannot undo a newer change.
+            function save() {
+                var fields = Object.keys(dirty);
+                if(saving || !fields.length) {
+                    return;
+                }
+
+                var data = form.serializeArray();
+                fields.forEach(function(name) {
+                    // Include unchecked boxes, which serializeArray omits.
+                    data.push({name: "changed", value: name});
+                });
+                dirty = {};
+                saving = true;
+                window.addEventListener("beforeunload", warnBeforeLeaving);
+                retry.hide();
+                status.text("Saving…");
+                $.ajax({
+                    url: form.attr("action"),
+                    type: "POST",
+                    data: data,
+                    dataType: "json",
+                    global: false
+                }).always(function(response) {
+                    saving = false;
+                    fields.forEach(function(name) {
+                        if(response && response.saved === true) {
+                            delete failed[name];
+                        }else{
+                            failed[name] = true;
+                        }
+                    });
+                    if(Object.keys(dirty).length) {
+                        save();
+                    }else if(Object.keys(failed).length) {
+                        retry.show();
+                        status.text("Could not save all changes. Use the button to retry.");
+                    }else{
+                        window.removeEventListener("beforeunload", warnBeforeLeaving);
+                        status.text("Saved");
+                    }
+                });
+            }
+
+            form.on("change", function(e) {
+                dirty[e.target.name] = true;
+                save();
+            });
+            form.on("submit", function(e) {
+                e.preventDefault();
+                // Only retry failed fields on explicit submission, never on an unrelated edit.
+                $.extend(dirty, failed);
+                save();
+            });
+        });
+
         // Bookmark adding
         $("#add-bookmark").on("submit", function(e) {
             e.preventDefault();
